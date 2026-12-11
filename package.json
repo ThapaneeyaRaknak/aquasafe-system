@@ -1,0 +1,35 @@
+{
+  "name": "aquasafe-desktop",
+  "version": "2.0.0",
+  "description": "AquaSafe Command & Weather Disaster Platform",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "build": {
+    "appId": "com.aquasafe.desktop",
+    "productName": "AquaSafe",
+    "icon": "icon.png",
+    "files": [
+      "main.js",
+      "icon.png",
+      "backend/**/*"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "icon.png"
+    }
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0"
+  }
+}
