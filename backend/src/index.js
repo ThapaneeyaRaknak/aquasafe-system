@@ -1,13 +1,26 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const crypto = require('crypto');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
 const db = require('./db');
-require('dotenv').config();
+const auth = require('./auth');
 
 const app = express();
-app.use(cors());
+
+if (process.env.TRUST_PROXY) {
+  const v = process.env.TRUST_PROXY;
+  app.set('trust proxy', /^\d+$/.test(v) ? Number(v) : v);
+}
+
+// หมายเหตุ: ยังปิด CSP ไว้เพราะหน้าเว็บโหลด Tailwind/Leaflet จาก CDN และมี inline script
+// เมื่อย้ายไลบรารีมาไว้ในเครื่อง (ขั้นตอนออฟไลน์) ค่อยเปิด CSP
+app.use(helmet({ contentSecurityPolicy: false }));
+
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+app.use(cors({ origin: allowedOrigins.length ? allowedOrigins : false }));
 app.use(express.json());
 
 const frontendPath = fs.existsSync(path.join(__dirname, '../frontend'))
@@ -15,12 +28,41 @@ const frontendPath = fs.existsSync(path.join(__dirname, '../frontend'))
   : path.join(__dirname, '../../frontend');
 app.use(express.static(frontendPath));
 
-const AGENCY_INVITE_CODE = 'RESCUE-HQ-2026';
+const RESCUER_INVITE_CODE = process.env.RESCUER_INVITE_CODE || '';
+const AUTO_APPROVE_VOLUNTEERS = process.env.AUTO_APPROVE_VOLUNTEERS === 'true';
 
-function hashPin(pin) {
-  return crypto.createHash('sha256').update(String(pin)).digest('hex');
-}
+const { approved, command, isCommand, audit } = auth;
 
+// ---------------------------------------------------------------- Rate limit
+// นับเฉพาะครั้งที่ล้มเหลว และคีย์ตาม IP แบบหลวม ๆ เพราะเครือข่ายมือถือไทยมักใช้ IP ร่วมกันหลายคน (CGNAT)
+const failureLimiter = (limit, message) => rateLimit({
+  windowMs: 15 * 60 * 1000, limit, skipSuccessfulRequests: true,
+  standardHeaders: 'draft-7', legacyHeaders: false, message: { error: message },
+});
+const loginLimiter = failureLimiter(30, 'พยายามเข้าสู่ระบบผิดหลายครั้งเกินไป กรุณารอสักครู่แล้วลองใหม่');
+const trackLimiter = failureLimiter(60, 'ขอข้อมูลบ่อยเกินไป กรุณารอสักครู่');
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, limit: 60, standardHeaders: 'draft-7', legacyHeaders: false,
+  message: { error: 'ลงทะเบียนบ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่' },
+});
+// แจ้ง SOS ตั้งเพดานสูงมาก ไม่ให้ขวางผู้ประสบภัยตัวจริง แค่กันการยิงท่วม
+const sosLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false,
+  message: { error: 'ระบบได้รับคำขอจำนวนมาก กรุณาโทร 1669 หากเป็นเหตุเร่งด่วน' },
+});
+
+// บันทึก audit log ให้ทุกการเขียนข้อมูลที่สำเร็จ (ข้าม GPS beacon ที่ถี่มาก และ auth ที่บันทึกเอง)
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET') return next();
+  res.on('finish', () => {
+    if (res.statusCode >= 400) return;
+    if (req.path === '/field/beacon' || req.path.startsWith('/auth/')) return;
+    audit(req, `${req.method} ${req.baseUrl}${req.path}`, req.originalUrl.split('?')[0]);
+  });
+  next();
+});
+
+// ---------------------------------------------------------------- ฟังก์ชันช่วย
 // ฟังก์ชันช่วยแปลงค่า '-' หรือค่าว่างให้เป็น null (ป้องกัน Error ชนิดข้อมูล UUID / Numeric ใน PostgreSQL)
 function cleanNull(val) {
   if (val === undefined || val === null) return null;
@@ -32,6 +74,15 @@ function cleanNull(val) {
   return val;
 }
 
+// ข้อความอิสระที่ผู้ใช้กรอก: ตัดอักขระ < > " ' ` ออก และจำกัดความยาว
+// เพราะหน้าเว็บปัจจุบันนำข้อความเหล่านี้ไปใส่ใน HTML ตรง ๆ (กัน stored XSS ชั้นแรก)
+function cleanText(val, max = 200) {
+  const v = cleanNull(val);
+  if (v === null) return null;
+  const s = String(v).replace(/[<>"'`]/g, '').trim().slice(0, max);
+  return s === '' ? null : s;
+}
+
 function cleanUuid(val) {
   const cleaned = cleanNull(val);
   if (!cleaned) return null;
@@ -39,131 +90,231 @@ function cleanUuid(val) {
   return uuidRegex.test(cleaned) ? cleaned : null;
 }
 
+const PHONE_RE = /^[0-9+\- ]{8,20}$/;
+function isWeakPin(pin) {
+  if (/^(\d)\1{5}$/.test(pin)) return true;                       // 000000, 111111
+  if ('0123456789012345'.includes(pin) || '9876543210987654'.includes(pin)) return true; // 123456, 654321
+  return ['121212', '112233', '123123', '123321', '111222', '696969'].includes(pin);
+}
+
+// รูปภาพหลักฐานต้องเป็น URL http(s) หรือรูป data: เท่านั้น (กัน javascript: URL)
+function cleanPhotoUrl(val) {
+  const v = cleanNull(val);
+  if (!v) return null;
+  const s = String(v);
+  return /^(https?:\/\/|data:image\/(png|jpe?g|webp|gif);base64,)/i.test(s) ? s : null;
+}
+
+function stripSecrets(row) {
+  if (row && typeof row === 'object') delete row.track_token_hash;
+  return row;
+}
+
 // ============================================================================
 // 0. ระบบลงทะเบียน & เข้าสู่ระบบสำหรับเจ้าหน้าที่และอาสาสมัคร
 // ============================================================================
-app.post('/api/auth/register', async (req, res) => {
-  const full_name = cleanNull(req.body.full_name);
+const LOGIN_FAIL_MSG = 'เบอร์โทรศัพท์หรือรหัสผ่านไม่ถูกต้อง';
+
+function publicUser(acct, extra = {}) {
+  return {
+    user_id: acct.user_id,
+    team_id: acct.team_id || null,
+    full_name: acct.full_name,
+    phone_number: acct.phone_number,
+    role: acct.role,
+    access_level: acct.access_level,
+    unit_type: acct.unit_type || '',
+    zone: acct.zone || '',
+    ...extra,
+  };
+}
+
+app.post('/api/auth/register', registerLimiter, async (req, res) => {
+  const full_name = cleanText(req.body.full_name, 100);
   const phone_number = cleanNull(req.body.phone_number);
   const pin = cleanNull(req.body.pin);
   const role = cleanNull(req.body.role);
   const invite_code = cleanNull(req.body.invite_code);
-  const unit_type = cleanNull(req.body.unit_type);
-  const zone = cleanNull(req.body.zone);
+  const unit_type = cleanText(req.body.unit_type, 100);
+  const zone = cleanText(req.body.zone, 100);
 
   if (!full_name || !phone_number || !pin) {
     return res.status(400).json({ error: 'กรุณากรอกชื่อ-นามสกุล เบอร์โทรศัพท์ และรหัส PIN ให้ครบถ้วน' });
   }
+  if (!PHONE_RE.test(String(phone_number))) {
+    return res.status(400).json({ error: 'รูปแบบเบอร์โทรศัพท์ไม่ถูกต้อง' });
+  }
   if (!/^\d{6}$/.test(String(pin))) {
     return res.status(400).json({ error: 'รหัส PIN ต้องเป็นตัวเลข 6 หลัก' });
   }
-  if (role === 'rescuer' && invite_code !== AGENCY_INVITE_CODE) {
-    return res.status(403).json({ error: 'รหัสยืนยันหน่วยงานไม่ถูกต้อง (ติดต่อศูนย์บัญชาการหลัก)' });
+  if (isWeakPin(String(pin))) {
+    return res.status(400).json({ error: 'รหัส PIN เดาง่ายเกินไป (เช่น 123456, 000000) กรุณาตั้งใหม่' });
   }
 
-  const dbRole = role === 'rescuer' ? 'rescuer' : 'volunteer';
-  const storedName = `${full_name} [${unit_type || 'หน่วยปฏิบัติการ'}]`;
+  const wantsRescuer = role === 'rescuer';
+  if (wantsRescuer) {
+    if (!RESCUER_INVITE_CODE) {
+      return res.status(403).json({ error: 'ยังไม่เปิดรับลงทะเบียนเจ้าหน้าที่หน่วยงานผ่านหน้านี้ (ติดต่อศูนย์บัญชาการหลัก)' });
+    }
+    if (!invite_code || !auth.safeEqual(invite_code, RESCUER_INVITE_CODE)) {
+      return res.status(403).json({ error: 'รหัสยืนยันหน่วยงานไม่ถูกต้อง (ติดต่อศูนย์บัญชาการหลัก)' });
+    }
+  }
 
+  const dbRole = wantsRescuer ? 'rescuer' : 'volunteer';
+  const accessLevel = wantsRescuer || AUTO_APPROVE_VOLUNTEERS ? 'field' : 'pending';
+  const storedName = `${full_name} [${unit_type || 'หน่วยปฏิบัติการ'}]`;
+  const ALREADY = 'เบอร์นี้ลงทะเบียนแล้ว กรุณาเข้าสู่ระบบ หากลืม PIN ให้ติดต่อศูนย์บัญชาการเพื่อรีเซ็ต';
+
+  const client = await db.getClient();
   try {
-    const userRes = await db.query(
+    await client.query('BEGIN');
+
+    const exists = await client.query(`SELECT 1 FROM field_credentials WHERE phone_number = $1`, [phone_number]);
+    if (exists.rowCount > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: ALREADY });
+    }
+
+    // เขียนทับได้เฉพาะแถวที่เป็น citizen (เคยแจ้ง SOS มาก่อน) ไม่แตะบัญชีเจ้าหน้าที่/บทบาทอื่น
+    const userRes = await client.query(
       `INSERT INTO users (phone_number, full_name, role)
        VALUES ($1, $2, $3)
        ON CONFLICT (phone_number) DO UPDATE
          SET full_name = EXCLUDED.full_name,
              role = EXCLUDED.role,
              updated_at = NOW()
+         WHERE users.role = 'citizen'
        RETURNING user_id, phone_number, full_name, role`,
       [phone_number, storedName, dbRole]
     );
+    if (userRes.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: ALREADY });
+    }
 
-    const credRes = await db.query(
-      `INSERT INTO field_credentials (phone_number, pin_hash, role, unit_type, zone)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (phone_number) DO UPDATE
-         SET pin_hash = EXCLUDED.pin_hash,
-             role = EXCLUDED.role,
-             unit_type = EXCLUDED.unit_type,
-             zone = EXCLUDED.zone,
-             updated_at = NOW()
+    const credRes = await client.query(
+      `INSERT INTO field_credentials (phone_number, pin_hash, role, unit_type, zone, access_level)
+       VALUES ($1, $2, $3, $4, $5, $6)
        RETURNING team_id`,
-      [phone_number, hashPin(pin), dbRole, unit_type, zone]
+      [phone_number, await auth.hashSecret(pin), dbRole, unit_type, zone, accessLevel]
     );
+    await client.query('COMMIT');
+
+    const acct = {
+      ...userRes.rows[0],
+      team_id: credRes.rows[0]?.team_id || null,
+      unit_type, zone, access_level: accessLevel,
+    };
+    audit(req, 'auth.register', phone_number, { role: dbRole, access_level: accessLevel }, phone_number);
 
     res.status(201).json({
-      message: 'ลงทะเบียนสำเร็จ',
-      user: {
-        ...userRes.rows[0],
-        team_id: credRes.rows[0]?.team_id || null,
-        unit_type: unit_type || '',
-        zone: zone || ''
-      }
+      message: accessLevel === 'pending'
+        ? 'ลงทะเบียนสำเร็จ กรุณารอศูนย์บัญชาการอนุมัติก่อนเริ่มรับภารกิจ'
+        : 'ลงทะเบียนสำเร็จ',
+      token: auth.signToken(acct),
+      user: publicUser(acct),
     });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') return res.status(409).json({ error: ALREADY });
     console.error('Register error:', err);
-    res.status(500).json({ error: 'ไม่สามารถลงทะเบียนได้: ' + err.message });
+    res.status(500).json({ error: 'ไม่สามารถลงทะเบียนได้' });
+  } finally {
+    client.release();
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   const phone_number = cleanNull(req.body.phone_number);
-  const pin = cleanNull(req.body.pin);
-  const zone = cleanNull(req.body.zone);
-  const unit_type = cleanNull(req.body.unit_type);
+  const secret = cleanNull(req.body.pin !== undefined ? req.body.pin : req.body.password);
+  const zone = cleanText(req.body.zone, 100);
+  const unit_type = cleanText(req.body.unit_type, 100);
 
-  if (!phone_number || !pin) {
-    return res.status(400).json({ error: 'กรุณากรอกเบอร์โทรศัพท์และรหัส PIN' });
+  if (!phone_number || !secret) {
+    return res.status(400).json({ error: 'กรุณากรอกเบอร์โทรศัพท์และรหัสผ่าน/PIN' });
+  }
+  if (String(secret).length > 128 || String(phone_number).length > 30) {
+    return res.status(400).json({ error: LOGIN_FAIL_MSG });
   }
 
   try {
     const credRes = await db.query(
-      `SELECT c.pin_hash, c.role, c.unit_type, c.zone, c.team_id, u.user_id, u.full_name, u.phone_number
+      `SELECT c.pin_hash, c.role, c.unit_type, c.zone, c.team_id, c.access_level,
+              c.failed_attempts, c.locked_until, c.disabled_at,
+              u.user_id, u.full_name, u.phone_number
        FROM field_credentials c
        JOIN users u ON u.phone_number = c.phone_number
        WHERE c.phone_number = $1`,
       [phone_number]
     );
-
-    if (credRes.rows.length === 0) {
-      return res.status(404).json({ error: 'ไม่พบเบอร์โทรศัพท์นี้ในระบบ กรุณาลงทะเบียนก่อนเข้าใช้งาน' });
-    }
-
     const account = credRes.rows[0];
-    if (account.pin_hash !== hashPin(pin)) {
-      return res.status(401).json({ error: 'รหัส PIN 6 หลักไม่ถูกต้อง' });
+
+    if (!account) {
+      await auth.verifySecret(secret, await auth.dummyHash()); // หน่วงเวลาเท่ากัน กันการเดาว่าเบอร์ไหนมีในระบบ
+      audit(req, 'auth.login_failed', phone_number, { reason: 'unknown_phone' }, phone_number);
+      return res.status(401).json({ error: LOGIN_FAIL_MSG });
     }
 
-    if (zone) {
-      await db.query(
-        `UPDATE field_credentials SET zone = $1, updated_at = NOW() WHERE phone_number = $2`,
-        [zone, phone_number]
-      );
+    if (account.locked_until && new Date(account.locked_until) > new Date()) {
+      const mins = Math.ceil((new Date(account.locked_until) - new Date()) / 60000);
+      audit(req, 'auth.login_locked', phone_number, null, phone_number);
+      return res.status(429).json({ error: `ใส่รหัสผิดหลายครั้ง บัญชีถูกล็อกชั่วคราว กรุณารออีกประมาณ ${mins} นาที` });
     }
+
+    const v = await auth.verifySecret(secret, account.pin_hash);
+    if (!v.ok) {
+      await db.query(
+        `UPDATE field_credentials
+         SET failed_attempts = CASE WHEN failed_attempts + 1 >= $2 THEN 0 ELSE failed_attempts + 1 END,
+             locked_until = CASE WHEN failed_attempts + 1 >= $2 THEN NOW() + make_interval(mins => $3::int) ELSE locked_until END
+         WHERE phone_number = $1`,
+        [phone_number, auth.MAX_FAILED_ATTEMPTS, auth.LOCK_MINUTES]
+      );
+      audit(req, 'auth.login_failed', phone_number, { reason: 'bad_secret' }, phone_number);
+      return res.status(401).json({ error: LOGIN_FAIL_MSG });
+    }
+
+    if (account.disabled_at) {
+      return res.status(403).json({ error: 'บัญชีนี้ถูกระงับการใช้งาน กรุณาติดต่อศูนย์บัญชาการ' });
+    }
+
+    // ล็อกอินสำเร็จ: ล้างตัวนับ, อัปเกรดแฮชเก่า, อัปเดตเขตปฏิบัติงาน
+    const newHash = v.needsRehash ? await auth.hashSecret(secret) : null;
+    await db.query(
+      `UPDATE field_credentials
+       SET failed_attempts = 0, locked_until = NULL,
+           pin_hash = COALESCE($2, pin_hash),
+           zone = COALESCE($3, zone),
+           updated_at = NOW()
+       WHERE phone_number = $1`,
+      [phone_number, newHash, zone]
+    );
+    auth.forgetAccount(phone_number);
+    audit(req, 'auth.login', phone_number, null, phone_number);
 
     res.json({
       message: 'เข้าสู่ระบบสำเร็จ',
-      user: {
-        user_id: account.user_id,
-        team_id: account.team_id || null,
-        full_name: account.full_name,
-        phone_number: account.phone_number,
-        role: account.role,
-        unit_type: unit_type || account.unit_type,
-        zone: zone || account.zone
-      }
+      token: auth.signToken(account),
+      user: publicUser(account, { unit_type: unit_type || account.unit_type || '', zone: zone || account.zone || '' }),
     });
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ error: 'เกิดข้อผิดพลาดในการเข้าสู่ระบบ: ' + err.message });
+    res.status(500).json({ error: 'เกิดข้อผิดพลาดในการเข้าสู่ระบบ' });
   }
+});
+
+app.get('/api/auth/me', auth.requireAuth, (req, res) => {
+  res.json({ user: publicUser(req.user) });
 });
 
 // ============================================================================
 // 0.5 ระบบส่งและดึงพิกัด GPS สดลงฐานข้อมูล PostGIS ถาวร
 // ============================================================================
-app.post('/api/field/beacon', async (req, res) => {
-  const phone_number = cleanNull(req.body.phone_number);
-  const team_id = cleanUuid(req.body.team_id);
-  const zone = cleanNull(req.body.zone);
+app.post('/api/field/beacon', ...approved, async (req, res) => {
+  const phone_number = req.user.phone_number; // ใช้ตัวตนจาก token เท่านั้น ไม่รับจาก body
+  const team_id = req.user.team_id || null;
+  const zone = cleanText(req.body.zone, 100);
   const { latitude, longitude } = req.body;
 
   if (!phone_number || latitude === undefined || longitude === undefined) {
@@ -206,11 +357,8 @@ app.post('/api/field/beacon', async (req, res) => {
   }
 });
 
-app.post('/api/field/offline', async (req, res) => {
-  const phone_number = cleanNull(req.body.phone_number);
-  if (!phone_number) {
-    return res.json({ status: 'offline' });
-  }
+app.post('/api/field/offline', auth.requireAuth, async (req, res) => {
+  const phone_number = req.user.phone_number;
 
   try {
     const credRes = await db.query(
@@ -241,7 +389,7 @@ app.post('/api/field/offline', async (req, res) => {
   }
 });
 
-app.get('/api/field/units', async (req, res) => {
+app.get('/api/field/units', ...approved, async (req, res) => {
   try {
     // ดึงหน่วยที่อัปเดตสัญญาณล่าสุดภายใน 5 นาทีจาก PostGIS
     const result = await db.query(`
@@ -268,7 +416,7 @@ app.get('/api/field/units', async (req, res) => {
   }
 });
 
-app.get('/api/teams', async (req, res) => {
+app.get('/api/teams', ...approved, async (req, res) => {
   try {
     const result = await db.query(`
       SELECT team_id, team_name, vehicle_type, status
@@ -285,9 +433,9 @@ app.get('/api/teams', async (req, res) => {
 // ============================================================================
 // 1. API รับแจ้งเหตุฉุกเฉิน (POST /api/sos)
 // ============================================================================
-app.post('/api/sos', async (req, res) => {
+app.post('/api/sos', sosLimiter, async (req, res) => {
   const phone_number = cleanNull(req.body.phone_number);
-  const full_name = cleanNull(req.body.full_name);
+  const full_name = cleanText(req.body.full_name, 100);
   const {
     latitude,
     longitude,
@@ -301,6 +449,14 @@ app.post('/api/sos', async (req, res) => {
   if (!phone_number || latitude === undefined || longitude === undefined) {
     return res.status(400).json({ error: 'กรุณาระบุเบอร์โทรศัพท์และพิกัด GPS (latitude, longitude)' });
   }
+  if (!PHONE_RE.test(String(phone_number))) {
+    return res.status(400).json({ error: 'รูปแบบเบอร์โทรศัพท์ไม่ถูกต้อง' });
+  }
+  const _lat = parseFloat(latitude);
+  const _lng = parseFloat(longitude);
+  if (!(_lat >= -90 && _lat <= 90 && _lng >= -180 && _lng <= 180)) {
+    return res.status(400).json({ error: 'พิกัด GPS ไม่ถูกต้อง' });
+  }
 
   const client = await db.getClient();
 
@@ -311,7 +467,9 @@ app.post('/api/sos', async (req, res) => {
       `INSERT INTO users (phone_number, full_name, role)
        VALUES ($1, $2, 'citizen')
        ON CONFLICT (phone_number) DO UPDATE
-         SET full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), users.full_name),
+         SET full_name = CASE WHEN users.role = 'citizen'
+                          THEN COALESCE(NULLIF(EXCLUDED.full_name, ''), users.full_name)
+                          ELSE users.full_name END,
              updated_at = NOW()
        RETURNING user_id`,
       [phone_number, full_name || 'ผู้ประสบภัยฉุกเฉิน']
@@ -345,11 +503,19 @@ app.post('/api/sos', async (req, res) => {
         [JSON.stringify(needs), JSON.stringify(vulnerable_groups), parseInt(total_victims, 10) || 1, parseInt(battery_level, 10) || 100, existingCaseId]
       );
 
+      let mergedToken = null;
+      const tk = await client.query(`SELECT track_token_hash FROM sos_cases WHERE case_id = $1`, [existingCaseId]);
+      if (!tk.rows[0]?.track_token_hash) {
+        mergedToken = auth.newTrackToken();
+        await client.query(`UPDATE sos_cases SET track_token_hash = $1 WHERE case_id = $2`,
+          [auth.hashToken(mergedToken), existingCaseId]);
+      }
+
       await client.query('COMMIT');
       return res.status(200).json({
         message: 'อัปเดตข้อมูลในเคสเดิมที่มีอยู่แล้วเรียบร้อย',
         is_duplicate_merged: true,
-        data: updatedRes.rows[0],
+        data: { ...stripSecrets(updatedRes.rows[0]), track_token: mergedToken },
       });
     }
 
@@ -362,14 +528,15 @@ app.post('/api/sos', async (req, res) => {
       priorityLevel = 1;
     }
 
+    const trackToken = auth.newTrackToken();
     const insertCaseRes = await client.query(
       `INSERT INTO sos_cases (
         reporter_id, location, priority_level, status, needs, 
-        vulnerable_groups, total_victims, battery_level, source_channel
+        vulnerable_groups, total_victims, battery_level, source_channel, track_token_hash
       )
       VALUES (
         $1, ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography, $4, 'pending', 
-        $5, $6, $7, $8, $9
+        $5, $6, $7, $8, $9, $10
       )
       RETURNING case_id, priority_level, status, total_victims, battery_level, created_at`,
       [
@@ -382,6 +549,7 @@ app.post('/api/sos', async (req, res) => {
         parseInt(total_victims, 10) || 1,
         parseInt(battery_level, 10) || 100,
         source_channel,
+        auth.hashToken(trackToken),
       ]
     );
 
@@ -398,7 +566,7 @@ app.post('/api/sos', async (req, res) => {
     res.status(201).json({
       message: 'ส่งสัญญาณขอความช่วยเหลือสำเร็จ',
       is_duplicate_merged: false,
-      data: newCase,
+      data: { ...newCase, track_token: trackToken },
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -412,7 +580,7 @@ app.post('/api/sos', async (req, res) => {
 // ============================================================================
 // 2. API ค้นหาเคสในรัศมีรอบตัว
 // ============================================================================
-app.get('/api/sos/nearby', async (req, res) => {
+app.get('/api/sos/nearby', ...approved, async (req, res) => {
   const { lat, lng, radius = 50000 } = req.query;
 
   if (!lat || !lng) {
@@ -475,7 +643,7 @@ app.get('/api/sos/nearby', async (req, res) => {
 // ============================================================================
 // 2.5 API ติดตามสถานะเคส & ตำแหน่งกู้ภัยแบบเรียลไทม์สำหรับประชาชน (GET /api/sos/track/:phone)
 // ============================================================================
-app.get('/api/sos/track/:phone', async (req, res) => {
+app.get('/api/sos/track/:phone', trackLimiter, async (req, res) => {
   const phone = cleanNull(req.params.phone);
   if (!phone) {
     return res.status(400).json({ error: 'กรุณาระบุเบอร์โทรศัพท์' });
@@ -501,7 +669,8 @@ app.get('/api/sos/track/:phone', async (req, res) => {
         ST_X(c.location::geometry) AS longitude,
         c.created_at,
         c.updated_at,
-        c.resolved_at
+        c.resolved_at,
+        c.track_token_hash
       FROM sos_cases c
       JOIN users u ON c.reporter_id = u.user_id
       LEFT JOIN rescue_teams t ON c.assigned_team_id = t.team_id
@@ -511,11 +680,19 @@ app.get('/api/sos/track/:phone', async (req, res) => {
       [phone]
     );
 
+    // ต้องมีรหัสติดตามที่ออกให้ตอนแจ้งเหตุ (ส่งใน header X-Track-Token) จึงจะดูสถานะ/ตำแหน่งกู้ภัยได้
+    // ตอบ 404 เหมือนกันทั้งกรณีไม่พบเคสและรหัสผิด เพื่อไม่ให้เดาได้ว่าเบอร์ไหนเคยแจ้งเหตุ
+    const NOT_FOUND = 'ไม่พบประวัติการแจ้งเหตุ หรือรหัสติดตามจากอุปกรณ์นี้ไม่ถูกต้อง';
     if (caseRes.rows.length === 0) {
-      return res.status(404).json({ error: 'ไม่พบประวัติการแจ้งเหตุของเบอร์โทรศัพท์นี้' });
+      return res.status(404).json({ error: NOT_FOUND });
     }
 
     const sosCase = caseRes.rows[0];
+    const presented = req.get('x-track-token');
+    if (!presented || !sosCase.track_token_hash || !auth.safeEqual(auth.hashToken(presented), sosCase.track_token_hash)) {
+      return res.status(404).json({ error: NOT_FOUND });
+    }
+    delete sosCase.track_token_hash;
 
     // 2. ดึงประวัติการดำเนินการ (Timeline Logs)
     const logsRes = await db.query(
@@ -583,11 +760,12 @@ app.get('/api/sos/track/:phone', async (req, res) => {
 // ============================================================================
 // 3. API รับเคส / จ่ายงาน (PATCH /api/sos/:caseId/claim)
 // ============================================================================
-app.patch('/api/sos/:caseId/claim', async (req, res) => {
+app.patch('/api/sos/:caseId/claim', ...approved, async (req, res) => {
   const caseId = cleanUuid(req.params.caseId);
-  const targetTeamId = cleanUuid(req.body.team_id);
-  const actorUserId = cleanUuid(req.body.actor_user_id);
-  const dispatch_note = cleanNull(req.body.dispatch_note);
+  // ภาคสนามรับงานในนามทีมของตัวเองเท่านั้น ศูนย์ใหญ่/หัวหน้าพื้นที่เลือกทีมที่จะมอบหมายได้
+  const targetTeamId = isCommand(req.user) ? cleanUuid(req.body.team_id) : (req.user.team_id || null);
+  const actorUserId = req.user.user_id;
+  const dispatch_note = cleanText(req.body.dispatch_note, 300);
 
   if (!caseId) {
     return res.status(400).json({ error: 'รหัสเคสไม่ถูกต้อง' });
@@ -640,12 +818,12 @@ app.patch('/api/sos/:caseId/claim', async (req, res) => {
 
     res.json({
       message: 'มอบหมายภารกิจสำเร็จ',
-      data: claimRes.rows[0],
+      data: stripSecrets(claimRes.rows[0]),
     });
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error claiming/dispatching case:', err);
-    res.status(500).json({ error: 'เกิดข้อผิดพลาดในการมอบหมายงาน: ' + err.message });
+    res.status(500).json({ error: 'เกิดข้อผิดพลาดในการมอบหมายงาน' });
   } finally {
     client.release();
   }
@@ -654,11 +832,11 @@ app.patch('/api/sos/:caseId/claim', async (req, res) => {
 // ============================================================================
 // 4. ปิดเคส / ช่วยเหลือสำเร็จแล้ว (PATCH /api/sos/:id/resolve)
 // ============================================================================
-app.patch('/api/sos/:id/resolve', async (req, res) => {
+app.patch('/api/sos/:id/resolve', ...approved, async (req, res) => {
   const id = cleanUuid(req.params.id);
-  const actorUserId = cleanUuid(req.body.actor_user_id);
-  const proofPhotoUrl = cleanNull(req.body.proof_photo_url);
-  const note = cleanNull(req.body.note);
+  const actorUserId = req.user.user_id;
+  const proofPhotoUrl = cleanPhotoUrl(req.body.proof_photo_url);
+  const note = cleanText(req.body.note, 300);
 
   if (!id) {
     return res.status(400).json({ error: 'รหัสเคสไม่ถูกต้อง' });
@@ -675,6 +853,20 @@ app.patch('/api/sos/:id/resolve', async (req, res) => {
     );
     const previousStatus = prevRes.rows[0]?.status || 'claimed';
     const assignedTeamId = prevRes.rows[0]?.assigned_team_id || null;
+
+    // ภาคสนามปิดได้เฉพาะเคสของทีมตัวเอง หรือเคสที่ตัวเองเป็นคนรับงาน
+    if (!isCommand(req.user)) {
+      const claimer = await client.query(
+        `SELECT actor_id FROM case_logs WHERE case_id = $1 AND new_status = 'claimed' ORDER BY created_at DESC LIMIT 1`,
+        [id]
+      );
+      const mine = (assignedTeamId && assignedTeamId === req.user.team_id) ||
+                   claimer.rows[0]?.actor_id === req.user.user_id;
+      if (!mine) {
+        await client.query('ROLLBACK');
+        return res.status(403).json({ error: 'ปิดเคสได้เฉพาะเคสที่หน่วยของคุณรับผิดชอบ', code: 'FORBIDDEN' });
+      }
+    }
 
     const updateRes = await client.query(
       `UPDATE sos_cases 
@@ -706,11 +898,11 @@ app.patch('/api/sos/:id/resolve', async (req, res) => {
     );
 
     await client.query('COMMIT');
-    res.json({ message: 'ปิดเคสสำเร็จ', data: updateRes.rows[0] });
+    res.json({ message: 'ปิดเคสสำเร็จ', data: stripSecrets(updateRes.rows[0]) });
   } catch (err) {
     await client.query('ROLLBACK');
     console.error('Error resolving case:', err);
-    res.status(500).json({ error: 'ไม่สามารถปิดเคสได้: ' + err.message });
+    res.status(500).json({ error: 'ไม่สามารถปิดเคสได้' });
   } finally {
     client.release();
   }
@@ -737,11 +929,11 @@ app.get('/api/shelters', async (req, res) => {
   }
 });
 
-app.post('/api/shelters', async (req, res) => {
+app.post('/api/shelters', ...command, async (req, res) => {
   try {
-    const name = cleanNull(req.body.name);
-    const address = cleanNull(req.body.address);
-    const contact_phone = cleanNull(req.body.contact_phone);
+    const name = cleanText(req.body.name, 150);
+    const address = cleanText(req.body.address, 300);
+    const contact_phone = cleanText(req.body.contact_phone, 30);
     const { capacity, current_occupancy, latitude, longitude } = req.body;
 
     if (!name || latitude === undefined || longitude === undefined) {
@@ -766,11 +958,11 @@ app.post('/api/shelters', async (req, res) => {
     res.status(201).json({ status: 'success', data: result.rows[0] });
   } catch (err) {
     console.error('Error creating shelter:', err);
-    res.status(500).json({ error: 'ไม่สามารถบันทึกศูนย์พักพิงได้: ' + err.message });
+    res.status(500).json({ error: 'ไม่สามารถบันทึกศูนย์พักพิงได้' });
   }
 });
 
-app.patch('/api/shelters/:id', async (req, res) => {
+app.patch('/api/shelters/:id', ...command, async (req, res) => {
   try {
     const id = cleanUuid(req.params.id);
     const { current_occupancy, is_active } = req.body;
@@ -791,7 +983,7 @@ app.patch('/api/shelters/:id', async (req, res) => {
     res.json({ status: 'success', data: result.rows[0] });
   } catch (err) {
     console.error('Error updating shelter:', err);
-    res.status(500).json({ error: 'ไม่สามารถอัปเดตศูนย์พักพิงได้: ' + err.message });
+    res.status(500).json({ error: 'ไม่สามารถอัปเดตศูนย์พักพิงได้' });
   }
 });
 
@@ -815,11 +1007,12 @@ app.get('/api/hazards', async (req, res) => {
   }
 });
 
-app.post('/api/hazards', async (req, res) => {
+app.post('/api/hazards', ...approved, async (req, res) => {
   try {
-    const reported_by = cleanUuid(req.body.reported_by);
-    const description = cleanNull(req.body.description);
-    const { hazard_type, water_depth_cm, latitude, longitude } = req.body;
+    const reported_by = req.user.user_id;
+    const description = cleanText(req.body.description, 300);
+    const { water_depth_cm, latitude, longitude } = req.body;
+    const hazard_type = cleanText(req.body.hazard_type, 50);
     const depth = parseInt(water_depth_cm, 10) || 0;
     const validType = hazard_type === 'power_line' ? 'power_line' : 'deep_water';
 
@@ -839,11 +1032,11 @@ app.post('/api/hazards', async (req, res) => {
     res.status(201).json({ status: 'success', data: result.rows[0] });
   } catch (err) {
     console.error('Error creating hazard:', err);
-    res.status(500).json({ error: 'ไม่สามารถบันทึกจุดน้ำท่วมได้: ' + err.message });
+    res.status(500).json({ error: 'ไม่สามารถบันทึกจุดน้ำท่วมได้' });
   }
 });
 
-app.patch('/api/hazards/:id/close', async (req, res) => {
+app.patch('/api/hazards/:id/close', ...command, async (req, res) => {
   try {
     const id = cleanUuid(req.params.id);
     if (!id) {
@@ -853,8 +1046,17 @@ app.patch('/api/hazards/:id/close', async (req, res) => {
     res.json({ status: 'success', message: 'ปิดจุดเฝ้าระวังน้ำท่วมเรียบร้อย' });
   } catch (err) {
     console.error('Error closing hazard:', err);
-    res.status(500).json({ error: 'ไม่สามารถปิดจุดเฝ้าระวังได้: ' + err.message });
+    res.status(500).json({ error: 'ไม่สามารถปิดจุดเฝ้าระวังได้' });
   }
+});
+
+// ตัวดักข้อผิดพลาดกลาง (เช่น JSON ที่ส่งมาผิดรูปแบบ)
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'รูปแบบข้อมูลที่ส่งมาไม่ถูกต้อง' });
+  }
+  console.error('Unhandled error:', err);
+  res.status(500).json({ error: 'เกิดข้อผิดพลาดภายในระบบ' });
 });
 
 const PORT = process.env.PORT || 3000;
